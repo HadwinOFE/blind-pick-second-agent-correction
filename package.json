@@ -1,0 +1,15 @@
+{
+  "name": "blind-pick-second-agent-correction",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Executes the runbynobody.com/v1/team second-agent correction loop and outputs the verbatim returned passage for make.fun Blind Pick.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "submit": "node src/made-loop.mjs submit",
+    "fetch": "node src/made-loop.mjs fetch",
+    "render": "node main.ts"
+  }
+}
