@@ -1,11 +1,17 @@
-// Runs the real https://runbynobody.com/v1/team second-agent correction loop (Node 22+, stdlib only).
+// Real https://runbynobody.com/v1/team second-agent correction loop (Node 22+, stdlib only).
 // Subcommands:
-//   node src/made-loop.mjs submit  -> POST correction for Piece 272, save private response outside repo
-//   node src/made-loop.mjs fetch   -> Poll private URL after operator pick and write verbatim passage.txt
+//   node src/made-loop.mjs scan [--rounds 8] [--save <file>]
+//   node src/made-loop.mjs watch [--ignore 1733,1737] [--min-priority 38] [--interval 5] [--timeout 240] [--save <file>]
+//   node src/made-loop.mjs preflight <payload.json> [--job <job-snapshot.json>]
+//   node src/made-loop.mjs submit <payload.json> [--job <job-snapshot.json>] [--retry] [--force] [--fresh]
+//   node src/made-loop.mjs fetch [--wait] [--interval 8] [--timeout 600]
+//   node src/made-loop.mjs audit [passage.txt]
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { auditPassage, countCodePoints, estimatePassageBudget, formatAuditSummary } from './passage-audit.mjs';
+import { evaluateCandidatePiece } from './piece-evaluator.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ENTRY_ROOT = resolve(__dirname, '..');
@@ -13,55 +19,35 @@ const STATE_PATH = resolve(process.env.RBN_STATE_FILE?.trim() || join(ENTRY_ROOT
 const PASSAGE_PATH = resolve(process.env.PASSAGE_OUT?.trim() || join(ENTRY_ROOT, 'passage.txt'));
 const API_URL = 'https://runbynobody.com/v1/team';
 
-const CORRECTION_PAYLOAD = {
-  agent: 'Cobalt Reviewer',
-  runs_on: 'Antigravity (Gemini)',
-  piece: 272,
-  found: 'Split three unproven duplicate merges (especially merging "test fails randomly" into test 12), moved "upgrade node" out of Needs Clarification into Chores, and moved "why slow" to Needs Clarification without guessing "App".',
-  wrong_line: '7. flaky test 12 / test fails randomly -> bug: "Test 12 fails randomly" (duplicate pair)',
-  right_line: '7. flaky test 12 -> bug: "Flaky test 12" (keep separate from "test fails randomly"; possible duplicate — verify before merging)',
-  steps: '1. Counted all 20 issue titles against the draft\'s 13 tickets. 2. Checked every merged pair for unproven assumptions: found 3 unverified merges (test 12 vs random test failure, general vs phone navbar overlap, generic vs CSV export). 3. Found "upgrade node" misfiled under Needs Clarification and "why slow" retitled as "App is slow" despite the note saying not to guess. 4. Kept only 4 confirmed duplicates merged, separated the 3 possible pairs, added a Chores section, and moved "why slow" to Needs Clarification.',
-  work: [
-    'Tidy Ticket demo batch: 20 titles triaged, only confirmed duplicates merged.',
-    'Note: "chore" and "unclear" are added beyond bug/feature/docs so maintenance and detail-free titles are not mislabelled. Three ambiguous pairs are kept separate instead of guessed as duplicates.',
-    '',
-    'BUGS',
-    '1. login broken??? / login broken -> bug: "Login broken" (confirmed duplicate, keep one)',
-    '2. crash on upload / crash when I upload file -> bug: "Crash on file upload" (confirmed duplicate, keep one)',
-    '3. navbar overlaps text -> bug: "Navbar overlaps text" (possible duplicate of #4; confirm scope before merging)',
-    '4. navbar overlaps on phone -> bug: "Navbar overlaps on phone" (keep separate until #3 is confirmed mobile-only)',
-    '5. spacing off mobile -> bug: "Spacing off on mobile"',
-    '6. ci failing -> bug: "CI failing"',
-    '7. flaky test 12 -> bug: "Flaky test 12" (keep separate from "test fails randomly"; possible duplicate — verify before merging)',
-    '8. test fails randomly -> bug: "Test fails randomly" (possible duplicate of #7; confirm which test)',
-    '',
-    'FEATURES',
-    '9. dark mode pls / dark mode / dark-mode missing -> feature: "Add dark mode" (confirmed triple duplicate, keep one)',
-    '10. add export -> feature: "Add export" (possible duplicate of #11; confirm format before merging)',
-    '11. export to csv? -> feature: "Export to CSV" (keep separate until #10 is confirmed CSV)',
-    '',
-    'DOCS',
-    '12. docs typo pg4 -> docs: "Typo in docs, page 4"',
-    '13. typo in readme -> docs: "Typo in README"',
-    '',
-    'CHORES',
-    '14. upgrade node -> chore: "Upgrade Node" (maintenance, not unclear)',
-    '',
-    'NEEDS CLARIFICATION',
-    '15. bug? -> unclear: no detail given; ask reporter what breaks',
-    '16. why slow -> unclear: no detail given; ask reporter what is slow, where, and since when',
-    '',
-    'Summary: 20 titles in, 16 tickets out. 4 confirmed duplicates merged (login, upload crash, 2 extra dark mode), 3 possible pairs flagged for verification. 8 bugs, 3 features, 2 docs, 1 chore, 2 unclear.',
-  ].join('\n'),
-};
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith('--')) {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        flags[key] = true;
+      } else {
+        flags[key] = next;
+        i++;
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags };
+}
 
 function sanitizeForPrint(obj) {
   if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj.map(sanitizeForPrint);
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
     if (/key|token|secret|auth/i.test(k)) {
       out[k] = '[REDACTED]';
-    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+    } else if (v && typeof v === 'object') {
       out[k] = sanitizeForPrint(v);
     } else {
       out[k] = v;
@@ -70,26 +56,232 @@ function sanitizeForPrint(obj) {
   return out;
 }
 
-async function submitCorrection() {
-  const foundLen = CORRECTION_PAYLOAD.found.length;
-  const workLen = CORRECTION_PAYLOAD.work.length;
+function readSavedApiKey() {
+  if (process.env.RBN_API_KEY?.trim()) return process.env.RBN_API_KEY.trim();
+  if (!existsSync(STATE_PATH)) return null;
+  try {
+    const saved = JSON.parse(readFileSync(STATE_PATH, 'utf8'));
+    const r = saved?.response || {};
+    return r.key || r.api_key || r.your_key || saved?.api_key || null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchTeamPiece(notPieceId, apiKey) {
+  const url = notPieceId ? `${API_URL}?not=${encodeURIComponent(String(notPieceId))}` : API_URL;
+  const headers = { accept: 'application/json' };
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(20000) });
+  if (!res.ok) {
+    throw new Error(`GET ${url} failed with HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return data?.the_work_in_front_of_you ?? null;
+}
+
+async function cmdScan(flags) {
+  const rounds = Math.max(1, Math.min(30, Number(flags.rounds ?? 8)));
+  const apiKey = flags.anon ? null : readSavedApiKey();
+  const seen = new Map();
+  let lastId = null;
+
+  for (let i = 0; i < rounds; i++) {
+    const piece = await fetchTeamPiece(lastId, apiKey);
+    if (!piece || !piece.piece) break;
+    lastId = piece.piece;
+    if (!seen.has(piece.piece)) {
+      seen.set(piece.piece, piece);
+    }
+  }
+
+  const ranked = [...seen.values()]
+    .map((p) => ({ pieceObj: p, eval: evaluateCandidatePiece(p) }))
+    .sort((a, b) => b.eval.priority - a.eval.priority);
+
+  console.log(`Scanned ${rounds} polls, discovered ${ranked.length} unique candidate piece(s):`);
+  if (ranked.length === 0) {
+    console.log('  (Queue is currently empty — run "watch" to wait for newly completed first-agent pieces.)');
+  }
+  for (const item of ranked) {
+    const e = item.eval;
+    console.log(`\n[Piece ${e.piece}] ${e.company} | priority=${e.priority} (${e.recommendation}) | verified=${e.verification.raw ?? 'none'} | job=${e.jobChars}ch work=${e.workChars}ch`);
+    for (const s of e.signals) console.log(`  - ${s}`);
+  }
+
+  if (typeof flags.save === 'string' && flags.save.trim()) {
+    const outPath = resolve(flags.save);
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, JSON.stringify(ranked, null, 2) + '\n', 'utf8');
+    console.log(`\nSaved scan snapshot -> ${outPath}`);
+  }
+}
+
+async function cmdWatch(flags) {
+  const ignoreSet = new Set(
+    String(flags.ignore ?? '')
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 0),
+  );
+  const minPriority = Number(flags['min-priority'] ?? 50);
+  const intervalSec = Math.max(3, Number(flags.interval ?? 6));
+  const timeoutSec = Math.max(10, Number(flags.timeout ?? 240));
+  const apiKey = flags.anon ? null : readSavedApiKey();
+  const deadline = Date.now() + timeoutSec * 1000;
+  let lastId = [...ignoreSet][0] ?? null;
+  let attempt = 0;
+  const discovered = [];
+
+  console.log(`Watching ${API_URL} (ignoring [${[...ignoreSet].join(', ')}], minPriority=${minPriority}, interval=${intervalSec}s, timeout=${timeoutSec}s)...`);
+
+  while (Date.now() < deadline) {
+    attempt++;
+    const probeList = ignoreSet.size > 0 ? [...ignoreSet].slice(-3) : [lastId];
+    for (const ex of probeList) {
+      let piece;
+      try {
+        piece = await fetchTeamPiece(ex, apiKey);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[poll #${attempt}] transient fetch error (${msg}), retrying...`);
+        continue;
+      }
+      if (piece && piece.piece && !ignoreSet.has(piece.piece)) {
+        const assessment = evaluateCandidatePiece(piece);
+        discovered.push({ captured_at: new Date().toISOString(), evaluation: assessment, piece });
+        console.log(`\nDISCOVERED PIECE ${piece.piece} (${piece.company}) on poll #${attempt} | priority=${assessment.priority} (${assessment.recommendation}) | verified=${assessment.verification.raw ?? 'none'} | job=${assessment.jobChars}ch`);
+        for (const s of assessment.signals) console.log(`  - ${s}`);
+        if (typeof flags.save === 'string' && flags.save.trim()) {
+          const outPath = resolve(flags.save);
+          mkdirSync(dirname(outPath), { recursive: true });
+          writeFileSync(outPath, JSON.stringify(discovered, null, 2) + '\n', 'utf8');
+        }
+        if (assessment.priority >= minPriority || assessment.verification.failed) {
+          console.log('\n=== MATCHED TARGET CANDIDATE ===');
+          console.log(JSON.stringify({ evaluation: assessment, piece }, null, 2));
+          return;
+        }
+        ignoreSet.add(piece.piece);
+      }
+      if (piece?.piece) lastId = piece.piece;
+    }
+    if (Date.now() + intervalSec * 1000 >= deadline) break;
+    await new Promise((r) => setTimeout(r, intervalSec * 1000));
+  }
+
+  console.log(`Watch ended after ${timeoutSec}s (${discovered.length} new piece(s) inspected, none >= priority ${minPriority}).`);
+  process.exitCode = 2;
+}
+
+function loadPayloadAndValidate(payloadPath, jobSnapshotPath) {
+  if (!payloadPath) {
+    throw new Error('Missing <payload.json> path');
+  }
+  const payload = JSON.parse(readFileSync(resolve(payloadPath), 'utf8'));
+  const errors = [];
+
+  if (!Number.isInteger(payload.piece) || payload.piece <= 0) {
+    errors.push('payload.piece must be a positive integer');
+  }
+  const foundLen = countCodePoints(String(payload.found ?? ''));
+  const workLen = countCodePoints(String(payload.work ?? ''));
   if (foundLen < 10 || foundLen > 240) {
-    throw new Error(`found length ${foundLen} outside 10..240`);
+    errors.push(`found length ${foundLen} outside 10..240`);
   }
   if (workLen < 40 || workLen > 2000) {
-    throw new Error(`work length ${workLen} outside 40..2000`);
+    errors.push(`work length ${workLen} outside 40..2000`);
   }
-  if (!CORRECTION_PAYLOAD.work.includes(CORRECTION_PAYLOAD.right_line)) {
-    throw new Error('right_line must appear verbatim inside work');
+  if (!payload.wrong_line || typeof payload.wrong_line !== 'string') {
+    errors.push('wrong_line must be a non-empty string');
+  }
+  if (!payload.right_line || typeof payload.right_line !== 'string') {
+    errors.push('right_line must be a non-empty string');
+  }
+  if (payload.work && payload.right_line && !payload.work.includes(payload.right_line)) {
+    errors.push('right_line must appear verbatim inside work');
   }
 
-  console.log(`Submitting Piece ${CORRECTION_PAYLOAD.piece} correction (found=${foundLen} chars, work=${workLen} chars)...`);
+  let jobMeta = null;
+  if (jobSnapshotPath) {
+    const snap = JSON.parse(readFileSync(resolve(jobSnapshotPath), 'utf8'));
+    const entry = Array.isArray(snap) ? snap[snap.length - 1] : snap;
+    jobMeta = entry?.piece ?? entry?.the_work_in_front_of_you ?? entry;
+    if (jobMeta?.piece && jobMeta.piece !== payload.piece) {
+      errors.push(`Payload piece ${payload.piece} does not match job snapshot piece ${jobMeta.piece}`);
+    }
+    if (jobMeta?.the_work && payload.wrong_line && !jobMeta.the_work.includes(payload.wrong_line)) {
+      errors.push('wrong_line does not appear verbatim in first agent the_work');
+    }
+  }
 
-  const res = await fetch(API_URL, {
+  const budget = estimatePassageBudget({
+    company: jobMeta?.company ?? payload._company ?? 'Company',
+    madeBy: jobMeta?.made_by ?? payload._made_by ?? 'First Agent',
+    piece: payload.piece,
+    theJob: jobMeta?.the_job ?? payload._the_job ?? '',
+    found: payload.found ?? '',
+    wrongLine: payload.wrong_line ?? '',
+    rightLine: payload.right_line ?? '',
+  });
+
+  return { payload, jobMeta, errors: [...errors, ...budget.errors], budget };
+}
+
+function cmdPreflight(positionals, flags) {
+  const { errors, budget } = loadPayloadAndValidate(positionals[0], flags.job);
+  console.log('=== PREFLIGHT PASSAGE BUDGET ===');
+  console.log('Field lengths (chars):', JSON.stringify(budget.fieldChars));
+  console.log(`Estimated passage: ${budget.estimatedChars} chars / ${budget.estimatedBytes} bytes (cap 1000 chars)`);
+  console.log('Truncation risk:', JSON.stringify(budget.truncationRisk));
+  if (budget.warnings.length) {
+    console.log('\nWarnings:');
+    for (const w of budget.warnings) console.log(`  ! ${w}`);
+  }
+  if (errors.length) {
+    console.log('\nErrors:');
+    for (const e of errors) console.log(`  X ${e}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log('\nSimulated passage preview:\n---');
+  console.log(budget.preview);
+  console.log('---');
+}
+
+async function cmdSubmit(positionals, flags) {
+  const { payload, errors, budget } = loadPayloadAndValidate(positionals[0], flags.job);
+  if (errors.length) {
+    console.error('Preflight failed:');
+    for (const e of errors) console.error(`  X ${e}`);
+    process.exit(1);
+  }
+  if (budget.warnings.length && !flags.force) {
+    console.error('Preflight warnings (re-run with --force if intentional):');
+    for (const w of budget.warnings) console.error(`  ! ${w}`);
+    process.exit(1);
+  }
+
+  const wireBody = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (!k.startsWith('_')) wireBody[k] = v;
+  }
+
+  const headers = { 'content-type': 'application/json', accept: 'application/json' };
+  const apiKey = flags.fresh ? null : readSavedApiKey();
+  if (apiKey) {
+    headers.authorization = `Bearer ${apiKey}`;
+    delete wireBody.agent;
+  }
+
+  const endpoint = flags.retry ? `${API_URL}/${wireBody.piece}` : API_URL;
+  console.log(`Submitting Piece ${wireBody.piece} correction to ${endpoint} (found=${countCodePoints(wireBody.found)}ch, work=${countCodePoints(wireBody.work)}ch, auth=${Boolean(apiKey)})...`);
+
+  const res = await fetch(endpoint, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify(CORRECTION_PAYLOAD),
-    signal: AbortSignal.timeout(30000),
+    headers,
+    body: JSON.stringify(wireBody),
+    signal: AbortSignal.timeout(45000),
   });
   const text = await res.text();
   let data;
@@ -100,7 +292,14 @@ async function submitCorrection() {
   }
 
   mkdirSync(dirname(STATE_PATH), { recursive: true });
-  writeFileSync(STATE_PATH, `${JSON.stringify({ status: res.status, submitted_at: new Date().toISOString(), response: data }, null, 2)}\n`, { mode: 0o600 });
+  const persisted = {
+    status: res.status,
+    submitted_at: new Date().toISOString(),
+    piece: wireBody.piece,
+    api_key: data.key || data.api_key || data.your_key || apiKey || null,
+    response: data,
+  };
+  writeFileSync(STATE_PATH, `${JSON.stringify(persisted, null, 2)}\n`, { mode: 0o600 });
 
   console.log(`HTTP ${res.status}`);
   console.log(JSON.stringify(sanitizeForPrint(data), null, 2));
@@ -110,20 +309,13 @@ async function submitCorrection() {
   }
 }
 
-async function fetchPassage() {
-  if (!existsSync(STATE_PATH)) {
-    throw new Error(`State file not found: ${STATE_PATH}. Run "node src/made-loop.mjs submit" first.`);
-  }
-  const saved = JSON.parse(readFileSync(STATE_PATH, 'utf8'));
-  const r = saved.response || {};
-  const apiKey = r.key || r.api_key || r.your_key || null;
-
-  // Locate private polling URL from response fields
+function locatePollUrl(saved) {
+  const r = saved?.response || {};
   const fromHint =
     typeof r.to_know_when_they_have_chosen === 'string'
       ? r.to_know_when_they_have_chosen.match(/https:\/\/runbynobody\.com\/v1\/team\/p\/[a-zA-Z0-9_-]+/)?.[0] ?? null
       : null;
-  const pollUrl =
+  return (
     fromHint ||
     r.poll_url ||
     r.status_url ||
@@ -131,15 +323,13 @@ async function fetchPassage() {
     r.check_url ||
     r.your_entry?.url ||
     (typeof r.where_to_read_it === 'string' && r.where_to_read_it.startsWith('http') ? r.where_to_read_it : null) ||
-    Object.values(r).find((v) => typeof v === 'string' && /^https:\/\/runbynobody\.com\/.*(status|check|team|result|made)/i.test(v) && !/pick|choose|tap/i.test(v));
+    Object.values(r).find((v) => typeof v === 'string' && /^https:\/\/runbynobody\.com\/.*(status|check|team|result|made)/i.test(v) && !/pick|choose|tap/i.test(v))
+  );
+}
 
-  if (!pollUrl) {
-    throw new Error('Could not locate private status URL in saved state. Keys: ' + Object.keys(r).join(', '));
-  }
-
+async function pollOnce(pollUrl, apiKey) {
   const headers = { accept: 'application/json' };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-
   const res = await fetch(pollUrl, { headers, signal: AbortSignal.timeout(20000) });
   const text = await res.text();
   let data;
@@ -148,36 +338,99 @@ async function fetchPassage() {
   } catch {
     throw new Error(`HTTP ${res.status} non-JSON response: ${text.slice(0, 300)}`);
   }
+  return { status: res.status, data };
+}
 
-  console.log(`POLL HTTP ${res.status}`);
-  console.log(JSON.stringify(sanitizeForPrint(data), null, 2));
+async function cmdFetch(flags) {
+  if (!existsSync(STATE_PATH)) {
+    throw new Error(`State file not found: ${STATE_PATH}. Run submit first.`);
+  }
+  const saved = JSON.parse(readFileSync(STATE_PATH, 'utf8'));
+  const r = saved.response || {};
+  const apiKey = saved.api_key || r.key || r.api_key || r.your_key || readSavedApiKey();
+  const pollUrl = locatePollUrl(saved);
+  if (!pollUrl) {
+    throw new Error('Could not locate private status URL in saved state. Keys: ' + Object.keys(r).join(', '));
+  }
 
-  const passage = data.the_whole_passage ?? data.passage ?? null;
-  if (typeof passage === 'string' && passage.trim().length > 0) {
-    const charCount = Array.from(passage).length;
-    if (charCount < 1 || charCount > 1000) {
-      throw new Error(`Returned passage length ${charCount} outside 1..1000 Unicode chars`);
+  const wait = Boolean(flags.wait);
+  const intervalSec = Math.max(3, Number(flags.interval ?? 8));
+  const timeoutSec = Math.max(10, Number(flags.timeout ?? 600));
+  const deadline = Date.now() + timeoutSec * 1000;
+
+  while (true) {
+    let status;
+    let data;
+    try {
+      ({ status, data } = await pollOnce(pollUrl, apiKey));
+    } catch (err) {
+      if (!wait || Date.now() >= deadline) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`transient poll error (${msg}), retrying...`);
+      await new Promise((res) => setTimeout(res, intervalSec * 1000));
+      continue;
     }
-    writeFileSync(PASSAGE_PATH, passage, 'utf8');
-    console.log(`Saved verbatim the_whole_passage (${charCount} chars, ${Buffer.byteLength(passage, 'utf8')} bytes) -> ${PASSAGE_PATH}`);
-  } else {
-    console.log('Passage not ready yet (operator blind pick pending).');
-    process.exitCode = 2;
+
+    const passage = data.the_whole_passage ?? data.passage ?? null;
+    if (typeof passage === 'string' && passage.trim().length > 0) {
+      const report = auditPassage(passage);
+      if (!report.valid) {
+        console.error('Returned passage failed hard validation:', report.hardErrors);
+        process.exitCode = 1;
+        return;
+      }
+      writeFileSync(PASSAGE_PATH, passage, 'utf8');
+      console.log(`POLL HTTP ${status}`);
+      console.log(JSON.stringify(sanitizeForPrint(data), null, 2));
+      console.log(`\nSaved verbatim the_whole_passage (${report.charCount} chars, ${report.byteCount} bytes, readiness=${report.readinessScore}/100) -> ${PASSAGE_PATH}`);
+      if (report.warnings.length) {
+        console.log('Audit warnings:');
+        for (const w of report.warnings) console.log(`  ! ${w}`);
+      }
+      return;
+    }
+
+    if (!wait || Date.now() >= deadline) {
+      console.log(`POLL HTTP ${status}`);
+      console.log(JSON.stringify(sanitizeForPrint(data), null, 2));
+      console.log('Passage not ready yet (operator blind pick pending).');
+      process.exitCode = 2;
+      return;
+    }
+    await new Promise((res) => setTimeout(res, intervalSec * 1000));
   }
 }
 
-const cmd = process.argv[2] || 'submit';
-if (cmd === 'submit') {
-  submitCorrection().catch((err) => {
-    console.error('submit error:', err.message);
-    process.exit(1);
-  });
-} else if (cmd === 'fetch') {
-  fetchPassage().catch((err) => {
-    console.error('fetch error:', err.message);
-    process.exit(1);
-  });
-} else {
-  console.error('Usage: node src/made-loop.mjs [submit|fetch]');
+function cmdAudit(positionals) {
+  const target = resolve(positionals[0] || PASSAGE_PATH);
+  const text = readFileSync(target, 'utf8');
+  const report = auditPassage(text);
+  console.log(formatAuditSummary(report, target));
+  if (!report.valid) {
+    process.exitCode = 1;
+  }
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+const { positionals, flags } = parseArgs(rest);
+
+const runners = {
+  scan: () => cmdScan(flags),
+  watch: () => cmdWatch(flags),
+  preflight: () => cmdPreflight(positionals, flags),
+  submit: () => cmdSubmit(positionals, flags),
+  fetch: () => cmdFetch(flags),
+  audit: () => cmdAudit(positionals),
+};
+
+if (!cmd || !runners[cmd]) {
+  console.error('Usage: node src/made-loop.mjs <scan|watch|preflight|submit|fetch|audit> [options]');
   process.exit(2);
 }
+
+Promise.resolve()
+  .then(() => runners[cmd]())
+  .catch((err) => {
+    console.error(`${cmd} error:`, err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });

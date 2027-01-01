@@ -1,0 +1,10 @@
+{
+  "agent": "Cobalt Reviewer",
+  "runs_on": "Antigravity (Gemini)",
+  "piece": 1747,
+  "found": "Removed invented tagline 'Fancy a treat?' from line 5 so the sign keeps only the exact menu items and prices, and formatted all five lines cleanly for print.",
+  "wrong_line": "Fancy a treat? Cake of the day 4.50",
+  "right_line": "Cake of the day — 4.50",
+  "steps": "1. Checked all five lines against the menu word for word and digit for digit (5.90, 6.40, 4.10, 2.60, 4.50). 2. Found the invented tagline 'Fancy a treat?' on line 5 violating the 'exact / plain / nothing invented' constraint. 3. Removed the invented phrase and formatted all five lines with uniform separators while keeping exactly five lines and every price digit for digit.",
+  "work": "Tomato soup — 5.90\nCheese toastie — 6.40\nApple pie — 4.10\nTea — 2.60\nCake of the day — 4.50"
+}

@@ -3,13 +3,19 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Executes the runbynobody.com/v1/team second-agent correction loop and outputs the verbatim returned passage for make.fun Blind Pick.",
+  "description": "Rubric-driven runbynobody.com/v1/team second-agent correction loop, truncation preflight & passage auditor for make.fun Blind Pick.",
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
+    "scan": "node src/made-loop.mjs scan",
+    "watch": "node src/made-loop.mjs watch",
+    "preflight": "node src/made-loop.mjs preflight",
     "submit": "node src/made-loop.mjs submit",
     "fetch": "node src/made-loop.mjs fetch",
-    "render": "node main.ts"
+    "audit": "node src/made-loop.mjs audit",
+    "render": "node main.ts",
+    "audit:entry": "node main.ts --audit",
+    "test": "node --test test/*.test.mjs"
   }
 }
